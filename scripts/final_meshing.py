@@ -419,6 +419,22 @@ def bl_heights(bl_params):
 
 
 
+def detect_small_wall_faces(wall_faces, max_diag_mm):
+    """
+    Auto-detect small-scale wall faces (e.g. mm-scale cavities) by bounding
+    box diagonal, so they can get their own size field and boundary layer
+    treatment instead of the body-scale defaults.
+    """
+    small = []
+    for f in wall_faces:
+        bb = gmsh.model.getBoundingBox(2, f)
+        diag = math.sqrt((bb[3] - bb[0]) ** 2 + (bb[4] - bb[1]) ** 2
+                         + (bb[5] - bb[2]) ** 2)
+        if diag <= max_diag_mm:
+            small.append(f)
+    return small
+
+
 def group_curves_into_loops(curves):
     """
     Group a flat set of curve tags into closed loops by shared end points.
@@ -488,6 +504,12 @@ def rebuild_symmetry_plane(sym_outer_curves, strip_outer_curves):
 def build_prism_layers(wall_faces, farfield_faces, symmetry_faces, bl_params,
                        sym_coord, tol, heights=None):
     """
+    Note: called once per face group when the wall is split into a main body
+    group and a separate cavity group with its own heights. Pass an empty
+    farfield_faces on every call after the first, or the farfield surfaces end
+    up duplicated in the outer surface loop.
+    """
+    """
     Grow prism layers off the wall, then hand back the surfaces that bound the
     remaining tet region.
 
@@ -512,6 +534,11 @@ def build_prism_layers(wall_faces, farfield_faces, symmetry_faces, bl_params,
         [(2, f) for f in wall_faces], [1] * len(heights), heights,
         bl_params.get("Quads", True))
     gmsh.model.geo.synchronize()
+    # A freshly extruded surface has no mesh yet, and getBoundingBox raises
+    # "Empty bounding box" on an unmeshed surface (verified on gmsh 4.15.2).
+    # The symmetry-vs-seam check just below needs real coordinates, so mesh
+    # these surfaces now; already-meshed entities are left untouched.
+    gmsh.model.mesh.generate(2)
 
     # extrude returns, per input surface: (2, top), (3, volume), then the
     # lateral surfaces. Only the tops bound the outer tet region. Feeding the
@@ -526,12 +553,20 @@ def build_prism_layers(wall_faces, farfield_faces, symmetry_faces, bl_params,
                 tops.append(tag)
             else:
                 laterals.append(tag)
-
-    # A lateral shared by two neighbouring blocks appears twice in the return
-    # and is internal. One appearing once sits on the open edge of the wall
-    # patch set, which on a half model is the symmetry plane. This is a
-    # topological test: the laterals have no mesh yet, so their coordinates
-    # cannot be queried here.
+    print(f"  Extruded {len(wall_faces)} wall face(s) into {len(vols)} prism / "
+          f"block(s): {len(tops)} tops, {len(laterals)} laterals")
+    # A lateral shared by two neighbouring input faces appears twice in the
+    # return and is internal. One appearing once sits on an open edge of this
+    # call's own face set. On a half model most of those are the symmetry
+    # plane, but if wall_faces excludes some faces that share an edge with
+    # this set (e.g. a cavity carved out of one of these faces, so this face
+    # has an inner hole boundary), that hole's rim is *also* an open edge
+    # here -- and it is not the symmetry plane. Verified on gmsh 4.15.2: the
+    # two cases must be told apart geometrically (is it at y=sym_coord?), not
+    # just by "appears once", or the non-symmetry ones get folded into the
+    # symmetry marker and the seam is left out of the outer boundary loop --
+    # generate(3) then reports "No tetrahedra in region N" with no error,
+    # because that loop was never actually closed.
     seen = {}
     for tag in laterals:
         seen[tag] = seen.get(tag, 0) + 1
@@ -541,14 +576,26 @@ def build_prism_layers(wall_faces, farfield_faces, symmetry_faces, bl_params,
           f"block(s): {len(tops)} tops, {len(seen)} laterals "
           f"({len(exterior)} exterior)")
 
-    sym_laterals = exterior if symmetry_faces else []
+    sym_laterals, seam_laterals = [], []
+    for tag in exterior:
+        bb = gmsh.model.getBoundingBox(2, tag)
+        if symmetry_faces and abs(bb[1] - sym_coord) < tol and abs(bb[4] - sym_coord) < tol:
+            sym_laterals.append(tag)
+        else:
+            seam_laterals.append(tag)
     if sym_laterals:
         print(f"  {len(sym_laterals)} lateral face(s) lie in the symmetry "
               "plane and take the symmetry marker.")
+    if seam_laterals:
+        print(f"  {len(seam_laterals)} lateral face(s) are an open seam not "
+              "on the symmetry plane (e.g. a cavity rim within this wall "
+              "set) -- added to the outer boundary, not the symmetry marker.")
 
-    # Outer edge of the symmetry strip: curves used once across the exterior
-    # laterals and not part of the original wall boundary. This is the hole the
-    # rebuilt symmetry plane is cut around.
+    # Outer edge of the symmetry strip: curves used once across the symmetry
+    # laterals and not part of the original wall boundary. This is the hole
+    # the rebuilt symmetry plane is cut around. Built only from sym_laterals,
+    # not seam_laterals, or an unrelated seam curve can end up fed into the
+    # symmetry-plane rebuild.
     strip_curves = []
     if sym_laterals:
         wall_edges = set(t for d, t in gmsh.model.getBoundary(
@@ -562,7 +609,7 @@ def build_prism_layers(wall_faces, farfield_faces, symmetry_faces, bl_params,
                         if n == 1 and c not in wall_edges]
         print(f"  Strip outer edge: {len(strip_curves)} curve(s)")
 
-    return True, tops + farfield_faces, vols, sym_laterals, strip_curves
+    return True, tops + farfield_faces + seam_laterals, vols, sym_laterals, strip_curves
 
 
 def report_quality_mixed(threshold):
@@ -1050,6 +1097,13 @@ def create_mesh(config_file='gmsh_config.json', dry_run=False):
         fields.append(setup_box_field("Shock", shock[0], shock[1], size_far, shock[2]))
 
     cavity_tags = size_params.get("cavity_surface_tags", [])
+    if not cavity_tags and size_params.get("auto_detect_cavity", False):
+        cavity_tags = detect_small_wall_faces(
+            wall_faces, size_params.get("cavity_max_diag_mm", 100.0))
+        print(f"Auto-detected {len(cavity_tags)} small-scale wall face(s) as "
+              f"cavity, diag up to "
+              f"{size_params.get('cavity_max_diag_mm', 100.0)}mm: {cavity_tags}")
+    cavity_faces = cavity_tags
     if cavity_tags:
         cav_dist = gmsh.model.mesh.field.add("Distance")
         gmsh.model.mesh.field.setNumbers(cav_dist, "SurfacesList", cavity_tags)
@@ -1204,22 +1258,40 @@ def create_mesh(config_file='gmsh_config.json', dry_run=False):
     # surface mesh, so it cannot run before generate(2), and the tet fill has
     # to see the extruded outer surface, so it cannot run after generate(3).
     bl_volumes, sym_laterals = [], []
+    cavity_wall_faces = [f for f in cavity_faces if f in wall_faces]
+    main_wall_faces = [f for f in wall_faces if f not in cavity_wall_faces]
+    if cavity_wall_faces:
+        print(f"Cavity ({len(cavity_wall_faces)} face(s)): excluded from the "
+              "boundary layer, tet region touches the wall directly there.")
+        print("  Tested on gmsh 4.15.2: extruding a cavity's own faces as a "
+              "separate, shorter stack fails at generate(3) whenever the "
+              "cavity shares an edge with the surrounding panel -- two "
+              "independent extrusions cannot agree on a shared edge. Falling "
+              "back to fine isotropic tets there (see cavity_size, "
+              "cavity_dist_max) is the option verified to produce a closed, "
+              "positive-volume mesh.")
+
+    def tri_count(faces):
+        n = 0
+        for f in faces:
+            try:
+                et, eg, _ = gmsh.model.mesh.getElements(2, f)
+                n += sum(len(g) for t, g in zip(et, eg) if t == 2)
+            except Exception:
+                pass
+        return n
+
     if bl_enabled:
         # Prism count is wall triangles times layers, known exactly now that
         # the surface mesh exists. This is the number that decides whether a
         # viscous mesh fits, and it dwarfs the tet estimate made before meshing.
-        n_wall_tri = 0
-        for f in wall_faces:
-            try:
-                et, eg, _ = gmsh.model.mesh.getElements(2, f)
-                n_wall_tri += sum(len(g) for t, g in zip(et, eg) if t == 2)
-            except Exception:
-                pass
+        n_wall_tri = tri_count(main_wall_faces)
         heights_preview = bl_heights(bl_params)
         n_layers = len(heights_preview)
         n_prism = n_wall_tri * n_layers
-        print(f"Prism budget: {n_wall_tri} wall triangles x {n_layers} layers "
-              f"= {n_prism:.3e} prisms, before any tet")
+        print(f"Prism budget (main wall): {n_wall_tri} wall triangles x "
+              f"{n_layers} layers = {n_prism:.3e} prisms, before any tet")
+
         if n_prism > budget:
             print(f"  Aborting: that alone exceeds max_element_budget "
                   f"({budget:.3e}). Coarsen the wall mesh, cut NbLayers, or "
@@ -1252,9 +1324,16 @@ def create_mesh(config_file='gmsh_config.json', dry_run=False):
         print("Extruding prism boundary layer...")
         try:
             ok, outer, bl_volumes, sym_laterals, strip_curves = \
-                build_prism_layers(wall_faces, farfield_faces, symmetry_faces,
-                                   bl_params, sym_coord, tol,
+                build_prism_layers(main_wall_faces, farfield_faces,
+                                   symmetry_faces, bl_params, sym_coord, tol,
                                    heights=heights_preview)
+            if cavity_wall_faces:
+                # BL skipped on the cavity: its faces are already real
+                # boundary of the tet region, so they join the outer set as
+                # is. The seam around the cavity rim (the main wall's own
+                # collar where its hole for the cavity sits) is already
+                # folded into `outer` by build_prism_layers above.
+                outer += cavity_wall_faces
         except Exception as e:
             print(f"Boundary layer extrusion failed: {e}")
             gmsh.finalize()

@@ -46,7 +46,9 @@
   "max_sampling": 400,
   "cavity_size": 1.0,
   "cavity_dist_max": 50,
-  "cavity_surface_tags": []
+  "cavity_surface_tags": [],
+  "auto_detect_cavity": true,
+  "cavity_max_diag_mm": 100.0
  },
  "nose_refinement_parameters": {
   "enable": true,
